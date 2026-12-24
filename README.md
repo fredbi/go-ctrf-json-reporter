@@ -131,7 +131,10 @@ name without `.json`.
 
 > [!NOTE]
 > Merging is not supported: every input must produce a different output file.
-> When two inputs have the same output, directly or through links, the command fails before it writes any report.
+> When two inputs have the same output path, the command fails before it writes any report.
+>
+> A report is never written over an input, or over another report of the same call through a link: that input fails,
+> the others are still converted and the exit code is 1.
 >
 > To merge the reports afterwards, use `merge` from [ctrf-cli](https://github.com/ctrf-io/ctrf-cli).
 > A CTRF report has a single `environment`, and `ctrf-cli` keeps the first report's: values that differ between reports,

@@ -167,6 +167,7 @@ func ctrfEnvFromFlags(cmd *commandContext) *ctrf.Environment {
 		cmd.buildNumber == "" {
 		return nil
 	}
+
 	return &ctrf.Environment{
 		AppName:     cmd.appName,
 		AppVersion:  cmd.appVersion,

@@ -145,34 +145,21 @@ type conversion struct {
 // A directory is walked in lexical order, for .json files only. A path that cannot be read becomes a conversion
 // with err set, so that the other inputs are still converted.
 //
-// Every output path is resolved here, before any input is read: two inputs with the same output file, or an output that
-// is also an input, are errors.
+// Every output path is rendered here, before any input is read: two inputs with the same output path are an error.
+// Paths are used as given, because cleaning "link/.." changes the file it names when link is a symbolic link.
 func planConversions(args []string, matcher *fileMatcher, output *outputTemplate) ([]*conversion, []string, error) {
 	var conversions []*conversion
 	var skipped []string
-	seen := make(map[string]bool)
 
-	// first returns true the first time it is called with a path, relative or absolute.
-	first := func(path string) bool {
-		key := path
-		if abs, err := filepath.Abs(path); err == nil {
-			key = abs
-		}
-		if seen[key] {
-			return false
-		}
-		seen[key] = true
-
-		return true
-	}
 	fail := func(path string, err error) {
-		if first(path) {
-			conversions = append(conversions, &conversion{input: path, err: err})
-		}
+		conversions = append(conversions, &conversion{input: path, err: err})
 	}
 	add := func(path string, info fs.FileInfo, explicit bool) {
-		if !first(path) {
-			return
+		for _, c := range conversions {
+			// The same file under another name is another input: -match reads other values from its name.
+			if c.info != nil && filepath.Base(c.input) == filepath.Base(path) && os.SameFile(c.info, info) {
+				return
+			}
 		}
 		values, ok := matcher.match(path)
 		if !ok {
@@ -186,7 +173,6 @@ func planConversions(args []string, matcher *fileMatcher, output *outputTemplate
 	}
 
 	for _, arg := range args {
-		arg = filepath.Clean(arg)
 		info, err := os.Stat(arg)
 		if err != nil {
 			fail(arg, err)
@@ -244,110 +230,26 @@ func walkJSON(dir string, add func(string, fs.FileInfo), fail func(string, error
 	})
 }
 
-// planOutputs sets the output path of every conversion whose input was found.
+// planOutputs sets the output path of every conversion whose input was found, and rejects a path used twice.
+//
+// [outputWriter] rejects different paths to the same file.
 func planOutputs(conversions []*conversion, output *outputTemplate) error {
-	type planned struct {
-		*conversion
-
-		target outputTarget
-	}
-
-	outputs := make([]planned, 0, len(conversions))
+	outputs := make(map[string]string)
 	for _, c := range conversions {
 		if c.err != nil {
 			continue
 		}
-		c.output = filepath.Clean(output.render(c.input, c.values))
-		target := newOutputTarget(c.output)
-		if input, ok := inputAt(target.file, conversions); ok {
-			return fmt.Errorf("output %s is also an input: it would overwrite %s", c.output, input)
+		c.output = output.render(c.input, c.values)
+		if other, dup := outputs[c.output]; dup {
+			return fmt.Errorf(
+				"inputs %s and %s both write %s: merging reports is not supported, add a placeholder to -output",
+				other, c.input, c.output,
+			)
 		}
-		for _, other := range outputs {
-			if other.output == c.output {
-				return fmt.Errorf(
-					"inputs %s and %s both write %s: merging reports is not supported, add a placeholder to -output",
-					other.input, c.input, c.output,
-				)
-			}
-			if other.target.same(target) {
-				return fmt.Errorf(
-					"inputs %s and %s both write the same file, as %s and %s: merging reports is not supported",
-					other.input, c.input, other.output, c.output,
-				)
-			}
-		}
-		outputs = append(outputs, planned{conversion: c, target: target})
+		outputs[c.output] = c.input
 	}
 
 	return nil
-}
-
-// inputAt returns the input stored in file, if any. A nil file does not exist yet.
-//
-// It compares files instead of paths, to see through links and case-insensitive file systems.
-func inputAt(file fs.FileInfo, conversions []*conversion) (string, bool) {
-	if file == nil {
-		return "", false
-	}
-	for _, c := range conversions {
-		if c.info != nil && os.SameFile(file, c.info) {
-			return c.input, true
-		}
-	}
-
-	return "", false
-}
-
-// maxLinks caps the symbolic links followed from an output path, to stop on a cycle.
-const maxLinks = 40
-
-// outputTarget identifies the file that [os.Create] opens for an output path, whether or not it exists.
-type outputTarget struct {
-	file fs.FileInfo // nil when the file does not exist
-
-	// dir and base locate a file to create. dir is nil when the directory does not exist.
-	dir  fs.FileInfo
-	base string
-}
-
-// newOutputTarget follows links in path, including a link to a file that does not exist: [os.Create] creates its target.
-func newOutputTarget(path string) outputTarget {
-	if file, err := os.Stat(path); err == nil {
-		return outputTarget{file: file}
-	}
-
-	for i := 0; i < maxLinks; i++ {
-		link, err := os.Readlink(path)
-		if err != nil {
-			break // not a link
-		}
-		if !filepath.IsAbs(link) {
-			// filepath.Join would drop "x/..", which is wrong when x is a link
-			dir, _ := filepath.Split(path)
-			link = dir + link
-		}
-		path = link
-	}
-
-	dir, base := filepath.Split(path)
-	target := outputTarget{base: base}
-	if info, err := os.Stat(dir + "."); err == nil {
-		target.dir = info
-	}
-
-	return target
-}
-
-// same returns true when t and other are the same file, or would create the same file.
-func (t outputTarget) same(other outputTarget) bool {
-	if t.file != nil && other.file != nil {
-		return os.SameFile(t.file, other.file)
-	}
-	if t.file != nil || other.file != nil || t.dir == nil || other.dir == nil {
-		return false
-	}
-
-	return t.base == other.base && os.SameFile(t.dir, other.dir)
 }
 
 // executeInputs converts the input files named by the command arguments, each to its own report.
@@ -410,6 +312,13 @@ func executeInputs(cmd *commandContext) error {
 
 // convertAll runs the conversions on at most workers goroutines, except those whose input was not found.
 func convertAll(cmd *commandContext, conversions []*conversion, workers int, matcher *fileMatcher) {
+	var writer outputWriter
+	for _, c := range conversions {
+		if c.info != nil {
+			writer.protect(c.input, c.info)
+		}
+	}
+
 	jobs := make(chan *conversion)
 	var wg sync.WaitGroup
 	for i := 0; i < workers && i < len(conversions); i++ {
@@ -417,7 +326,7 @@ func convertAll(cmd *commandContext, conversions []*conversion, workers int, mat
 		go func() {
 			defer wg.Done()
 			for c := range jobs {
-				c.err = convert(cmd, c, matcher)
+				c.err = convert(cmd, c, matcher, &writer)
 			}
 		}()
 	}
@@ -431,7 +340,7 @@ func convertAll(cmd *commandContext, conversions []*conversion, workers int, mat
 }
 
 // convert writes the report of c.input to c.output, and stores its summary in c.
-func convert(cmd *commandContext, c *conversion, matcher *fileMatcher) error {
+func convert(cmd *commandContext, c *conversion, matcher *fileMatcher, writer *outputWriter) error {
 	file, err := os.Open(c.input)
 	if err != nil {
 		return err
@@ -451,7 +360,7 @@ func convert(cmd *commandContext, c *conversion, matcher *fileMatcher) error {
 	if err != nil {
 		return fmt.Errorf("error parsing test results: %w", err)
 	}
-	if err := report.WriteFile(c.output); err != nil {
+	if err := writer.write(c.output, c.input, report); err != nil {
 		return fmt.Errorf("error writing the report to file: %w", err)
 	}
 
